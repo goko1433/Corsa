@@ -1,4 +1,4 @@
-const version='living-earth-v2.0.0';
+const version='living-earth-v2.0.1';
 self.addEventListener('install',e=>e.waitUntil(caches.open(version).then(c=>c.add(new Request('./index.html',{cache:'reload'}))).then(()=>self.skipWaiting())));
 self.addEventListener('activate',e=>e.waitUntil((async()=>{for(const k of await caches.keys())if(k.startsWith('living-earth-')&&k!==version)await caches.delete(k);await self.clients.claim()})()));
 self.addEventListener('fetch',e=>{

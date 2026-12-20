@@ -578,7 +578,7 @@ function overlays(){
 function resize(){
  let b=map.getBoundingClientRect();width=b.width;height=b.height;dpr=Math.min(devicePixelRatio||1,3,Math.sqrt(3500000/(width*height)));map.width=Math.round(width*dpr);map.height=Math.round(height*dpr);
  let ratio=Math.min(dpr,Math.sqrt(1850000/Math.max(1,width*height)),2.5);
- viewport.width=Math.max(1,Math.round(width*ratio));viewport.height=Math.max(1,Math.round(height*ratio));camera()
+ softKey="";viewport.width=Math.max(1,Math.round(width*ratio));viewport.height=Math.max(1,Math.round(height*ratio));camera()
 }
 function camera(){
  if(view3){camera3();return}
@@ -639,7 +639,7 @@ function label(c,yoff){
 function paint(t){
  g.setTransform(dpr,0,0,dpr,0,0);
  if(view3){
-  draw3(t);g.clearRect(0,0,width,height);extras3(t)
+  if(soft)software3(t);else draw3(t);g.clearRect(0,0,width,height);extras3(t)
  }else{
  if(dirty&&baseTime<0&&!pointers.size)terrain();
  else if(dirty&&!painting&&performance.now()-baseTime>2200){painting=tiles();dirty=false}
@@ -1064,7 +1064,7 @@ let buffers={},textures=[],shaderProgram,uniforms={},shadowFB,shadowSize=2048,ne
 function initGL(){
  try{
   gl=viewport.getContext('webgl',{alpha:false,antialias:true,depth:true,preserveDrawingBuffer:false,powerPreference:'high-performance'});
-  if(!gl)throw Error('WebGL');
+  if(!gl)return false;
   function shader(type,source){
    const a=gl.createShader(type);gl.shaderSource(a,source);gl.compileShader(a);
    if(!gl.getShaderParameter(a,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(a));return a
@@ -1182,13 +1182,138 @@ function livingMeshes(t){
  }
  return batch.subarray(0,ptr)
 }
+// Software depth renderer for browsers without WebGL. Both paths use identical world meshes.
+let soft=false,ink,softMeshes=[],softKey='',softTick=-1,softStamp='',softLayer=-1,softWater,softTint,softLast=0,softS=1024,softZ=new Float32Array(1024*1024),image3,zbuf,softTime=0;
+function startCPU(){
+ try{
+  ink=viewport.getContext('2d',{alpha:false});if(!ink)return false;
+  soft=true;built=-1;oldWorld=null;return true
+ }catch{return false}
+}
+function waterCPU(out,w,h,k){
+ const ax=CS/k,az=-SN/k,l=SN/(k*UP),m=CS/(k*UP),dx=cx-(w*ax+h*l)*.5,dz=cy-(w*az+h*m)*.5;
+ for(let y=0,i=0;y<h;y++){
+  let x0=dx+y*l,z0=dz+y*m;
+  for(let x=0;x<w;x++,i++,x0+=ax,z0+=az){
+   let deep=-81,ice=0;
+   if(x0>1&&x0<W-1&&z0>1&&z0<H-1){
+    let x1=x0-.5,z1=z0-.5,j=(x1|0)+(z1|0)*W,u=x1-(x1|0),v=z1-(z1|0);
+    deep=(relief[j]*(1-u)+relief[j+1]*u)*(1-v)+(relief[j+W]*(1-u)+relief[j+W+1]*u)*v;
+    deep=-81+(deep+81)*clamp((Math.min(x0,z0,W-x0,H-z0)-1)*.25);ice=climateMap[j*4+3]*clamp((Math.min(x0,z0,W-x0,H-z0)-1)*.34)
+   }
+   let a=clamp((deep+80)/65),b=clamp((deep+24)/21),c=clamp((deep+6)/6);
+   let ripple=Math.sin(x0*.6+z0*3.7)+Math.sin(x0*2.6+z0*2.8);
+   let d=ripple*3+(Math.abs(deep+2+ripple*.45)<.62?48:0)+(ripple>1.94?14:0);
+   let r=6+64*b+104*c+d,g=74+90*a+56*b+31*c+d,f=141+60*a+12*b+d;
+   if(ice>169){r=192+d;g=225+d;f=246+d}
+   let p=i*4;out[p]=r;out[p+1]=g;out[p+2]=f;out[p+3]=255;
+   zbuf[i]=(y-h*.5)*FW/(k*UP)
+  }
+ }
+}
+function cpuTriangles(buf,light,w,h,k,out){
+ let sc=softS/144,cs=CS*k,sn=SN*k,csV=cs*UP,snV=sn*UP,fw=FW*k,depth=light?softZ:zbuf;
+ for(let n=0;n<buf.length;n+=21){
+  let x=buf[n],y=buf[n+1],z=buf[n+2],u=buf[n+7]-x,v=buf[n+8]-y,q=buf[n+9]-z,r=buf[n+14]-x,b=buf[n+15]-y,d=buf[n+16]-z;
+  let ox,oy,px,py,ex,ey,origin,ds,dt;
+  if(light){
+   ox=(x+y*.86-56)*sc+w*.5;oy=(z+y*.49-52)*sc+h*.5;
+   px=(u+v*.86)*sc;py=(q+v*.49)*sc;ex=(r+b*.86)*sc;ey=(d+b*.49)*sc;origin=y;ds=v;dt=b
+  }else{
+   ox=w*.5+(x-cx)*cs-(z-cy)*sn;oy=h*.5+(x-cx)*snV+(z-cy)*csV-y*fw;
+   px=u*cs-q*sn;py=u*snV+q*csV-v*fw;ex=r*cs-d*sn;ey=r*snV+d*csV-b*fw;
+   origin=((x-cx)*SN+(z-cy)*CS)*FW+y*UP;ds=(u*SN+q*CS)*FW+v*UP;dt=(r*SN+d*CS)*FW+b*UP
+  }
+  let x1=Math.max(0,Math.ceil(ox+Math.min(0,px,ex)-.0001)),x2=Math.min(w-1,Math.floor(ox+Math.max(0,px,ex)+.0001));
+  if(x1>x2)continue;
+  let y1=Math.max(0,Math.ceil(oy+Math.min(0,py,ey)-.0001)),y2=Math.min(h-1,Math.floor(oy+Math.max(0,py,ey)+.0001));
+  if(y1>y2)continue;
+  let det=ex*py-px*ey;if(Math.abs(det)<.00001)continue;
+  let ax=-ey/det,ay=ex/det,bx=py/det,by=-px/det,style=buf[n+6];
+  let R=buf[n+3]*255,G=buf[n+4]*255,B=buf[n+5]*255;
+  for(let row=y1;row<=y2;row++){
+   let a=(x1-ox)*ax+(row-oy)*ay,e=(x1-ox)*bx+(row-oy)*by;
+   for(let col=x1,id=row*w+x1;col<=x2;col++,id++,a+=ax,e+=bx){
+    if(a<-.0001||e<-.0001||a+e>1.0001)continue;
+    let dep=origin+a*ds+e*dt;if(dep<depth[id])continue;depth[id]=dep;if(light)continue;
+    let xx=x+a*u+e*r,zz=z+a*q+e*d,yy=y+a*v+e*b,j=((xx|0)+(zz|0)*W)*4;
+    let cr=R,cg=G,cb=B;
+    if(style>=1){
+     let wet=climateMap[j+1]/255,shade=climateMap[j+2]/255,ice=climateMap[j+3]/255;
+     if(style>=8||ice>.62){cr=237;cg=246;cb=250}
+     else if(style>=6){cr=style>6?149:155;cg=style>6?148:168;cb=style>6?132:104}
+     else if(style>=2){
+      let dry=clamp((.41-wet)/.29),lush=clamp((wet+shade*.25-.37)/.54);
+      cr=163+dry*85-lush*87-(style-2)*6;cg=211-dry*29-lush*25-(style-2)*4;cb=70+lush*21+(style-2)*5;
+      if(ice>.2){cr+=ice*68;cg+=ice*53;cb+=ice*110}
+     }
+    }
+    if(style===-4){
+     cr+=(buf[n+10]*255-R)*a+(buf[n+17]*255-R)*e;
+     cg+=(buf[n+11]*255-G)*a+(buf[n+18]*255-G)*e;
+     cb+=(buf[n+12]*255-B)*a+(buf[n+19]*255-B)*e
+    }
+    if(style>=1||style===-4){
+     let ri=(((xx*8)|0)+((zz*8)|0)*W*8)*4;
+     if(softWater[ri+3]>112&&(style!==-4||softWater[ri]<180)){cr=softWater[ri];cg=softWater[ri+1];cb=softWater[ri+2];if(style<0){cr+=42;cg+=22;cb+=17}}
+    }
+    let sx=((xx+yy*.86-56)*sc+softS*.5)|0,sy=((zz+yy*.49-52)*sc+softS*.5)|0;
+    if(style!==-2&&softZ[sx+sy*softS]>yy+.23){
+     cr*=style===-4?.9:.64;cg*=style===-4?.94:.78;cb*=.91
+    }
+    let p=id*4;out[p]=cr;out[p+1]=cg;out[p+2]=cb;
+    if(layer){
+     let li=(((xx*3)|0)+((zz*3)|0)*W*3)*4,mix=softTint[li+3]/255*(layer<4?.71:1);
+     let dark=(layer===7?.38:layer===6?.69:1)*(1-mix);
+     for(let k=0;k<3;k++)out[p+k]=out[p+k]*dark+softTint[li+k]*mix
+    }
+    if(skyMode===2&&style===-2){out[p]=255;out[p+1]=185;out[p+2]=68}
+   }
+  }
+ }
+}
+function software3(t){
+ let now=performance.now(),stamp=live().map(c=>[stage(c),!!c.ai,c.towns.map(q=>q.i)]).join('|');
+ let active=pointers.size||orbits,m=active?.55:1;
+ let ratio=Math.min(1.7,Math.sqrt(760000/Math.max(1,width*height)),dpr)*m,w=Math.max(1,Math.round(width*ratio)),h=Math.max(1,Math.round(height*ratio));
+ let sk=[w,h,cx,cy,angle,pitch,zoom,skyMode,layer,terrainVersion,stamp].join('|');
+ if(oldWorld===s&&softKey===sk&&now-softTime<(layer?640:1540)&&!redress)return;
+ if(oldWorld===s&&active&&now-softTime<58)return;
+ softKey=sk;softTime=now;
+ let shadow=false;
+ if(oldWorld!==s||built!==terrainVersion||towns().length!==cityCount){
+  oldWorld=s;cityCount=towns().length;built=terrainVersion;softMeshes[0]=terraces();softStamp='';redress=true;softTick=-1
+ }
+ if(redress||now-softLast>6800&&s.t!==softTick){
+  softMeshes[1]=grove();redress=false;softLast=now;shadow=true
+ }
+ if(stamp!==softStamp){softMeshes[2]=towns3();ports();softStamp=stamp;shadow=true}
+ if(s.t!==softTick||shadow){
+  surfaceData();softWater=streamMap.getContext('2d').getImageData(0,0,W*8,H*8).data;softTick=s.t
+ }
+ if(layer&&(overlayDirty||layer!==softLayer)){overlays();softTint=tint.getContext('2d').getImageData(0,0,W*3,H*3).data}
+ softLayer=layer;
+ if(shadow){softZ.fill(0);for(let buf of softMeshes)cpuTriangles(buf,true,softS,softS,1,null)}
+ if(!image3||image3.width!==w||image3.height!==h||viewport.width!==w||viewport.height!==h){
+  viewport.width=w;viewport.height=h;image3=ink.createImageData(w,h);zbuf=new Float32Array(w*h)
+ }
+ let out=image3.data,k=scale*ratio;
+ waterCPU(out,w,h,k);
+ for(let buf of softMeshes)cpuTriangles(buf,false,w,h,k,out);
+ cpuTriangles(livingMeshes(t),false,w,h,k,out);
+ if(skyMode)for(let j=0;j<out.length;j+=4){
+  if(skyMode===1){out[j]=out[j]*1.1+18;out[j+1]=out[j+1]*.75+9;out[j+2]=out[j+2]*.62+5}
+  else if(out[j]!==255||out[j+1]!==185){out[j]=out[j]*.21+7;out[j+1]=out[j+1]*.36+9;out[j+2]=out[j+2]*.61+20}
+ }
+ ink.putImageData(image3,0,0)
+}
 let miniTime=-1e4,miniStatic=canvas(W,H),orbits=null,skyChoices=['Gündüz','Gün batımı','Gece'],viewPref='corsa.vista.2',storedCamera;
 function memoryView(){
  if(!view3)return;
  try{localStorage.setItem(viewPref,JSON.stringify({seed:s.seed,cx,cy,zoom,angle,pitch,skyMode}))}catch{}
 }
 function firstView(){
- view3=initGL();
+ view3=initGL()||startCPU();
  viewport.hidden=!view3;$('camera').hidden=!view3;$('inset').hidden=!view3;$('viewMode').hidden=!view3;
  if(!view3)return;
  default3();
@@ -1201,13 +1326,13 @@ function firstView(){
  changeSky(skyMode);
 }
 function toggleView(){
- if(!gl)return;
+ if(!gl&&!soft)return;
  if(view3){storedCamera={cx,cy,angle,pitch,zoom};view3=false;zoom=1;cx=W/2;cy=H/2;dirty=true;baseTime=-1e4}
  else{
   view3=true;cx=storedCamera.cx;cy=storedCamera.cy;zoom=storedCamera.zoom;angle=storedCamera.angle;pitch=storedCamera.pitch;
   built=-1;oldLayer=-1
  }
- viewport.hidden=$('camera').hidden=$('inset').hidden=!view3;
+ viewport.hidden=$("camera").hidden=$("inset").hidden=!view3;softKey="";
  $('viewMode').textContent=view3?'2D':'3D';resize()
 }
 function changeSky(n){
